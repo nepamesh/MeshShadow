@@ -44,11 +44,20 @@ def create_bot(store: DataStore, alert_channel_id: int = 0, guild_id: str = "",
     setup_commands(tree, store, web_base_url)
 
     alert_dispatcher = None
+    dispatchers_started = False
 
     @bot.event
     async def on_ready():
-        nonlocal alert_dispatcher
+        nonlocal alert_dispatcher, dispatchers_started
         log.info("Discord bot logged in as %s", bot.user)
+
+        # on_ready fires on every reconnect/resume, not just the first login.
+        # Only sync commands and spawn dispatcher tasks once per process, or
+        # a flaky gateway connection spawns duplicate dispatchers that race
+        # each other (e.g. duplicate purge-notice DMs).
+        if dispatchers_started:
+            return
+        dispatchers_started = True
 
         # Sync commands
         if guild_id:
