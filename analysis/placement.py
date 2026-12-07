@@ -11,6 +11,10 @@ are also forced ≥500m apart from each other.
 Candidate pool: cells with `shadow_score >= 0.8` (strongest shadow first),
 falling back to all shadow cells if fewer than 50 strong candidates exist.
 Downsampled to ~1000 cells if the pool is larger to keep the inner loop fast.
+
+Each candidate's in-range cells are found once with a KD-tree on a local
+equirectangular projection (accurate to well under 0.1% at a 15 km range)
+rather than a full haversine sweep per candidate per pick.
 """
 
 import logging
@@ -18,6 +22,7 @@ import math
 import time
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 from database.store import DataStore
 
@@ -78,6 +83,20 @@ def suggest_placements(store: DataStore, max_range_km: float, num_suggestions: i
     log.info("Evaluating %d candidate placements from %d shadow cells",
              len(candidate_indices), len(shadow_cells))
 
+    # Precompute, once, which shadow cells each candidate would cover.
+    lat0 = math.radians(float(np.mean(shadow_lats)))
+    km_per_deg = math.pi * EARTH_RADIUS_KM / 180.0
+    xy = np.column_stack((shadow_lons * math.cos(lat0) * km_per_deg, shadow_lats * km_per_deg))
+    tree = cKDTree(xy)
+    covered_by = tree.query_ball_point(xy[candidate_indices], r=max_range_km, return_sorted=False)
+    covered_by = [np.asarray(ix, dtype=np.int32) for ix in covered_by]
+    elev_bonus = []
+    for ci in candidate_indices:
+        elev = shadow_cells[ci].get("elevation_m")
+        # Prefer higher elevation cells
+        elev_bonus.append(1.0 + (elev / 1000.0 * 0.1) if elev and elev > 0 else 1.0)
+    del tree, xy
+
     suggestions = []
     used_positions = set()
 
@@ -86,7 +105,7 @@ def suggest_placements(store: DataStore, max_range_km: float, num_suggestions: i
         best_idx = -1
         best_covered = None
 
-        for ci in candidate_indices:
+        for k, ci in enumerate(candidate_indices):
             c_lat = shadow_lats[ci]
             c_lon = shadow_lons[ci]
 
@@ -100,26 +119,19 @@ def suggest_placements(store: DataStore, max_range_km: float, num_suggestions: i
             if too_close:
                 continue
 
-            distances = _haversine_grid(c_lat, c_lon, shadow_lats, shadow_lons)
-            covered_mask = distances <= max_range_km
-            reduction = float(np.sum(shadow_scores[covered_mask]))
-
-            # Prefer higher elevation cells
-            elev = shadow_cells[ci].get("elevation_m")
-            elev_bonus = 1.0 + (elev / 1000.0 * 0.1) if elev and elev > 0 else 1.0
-
-            score = reduction * elev_bonus
+            covered = covered_by[k]
+            score = float(shadow_scores[covered].sum()) * elev_bonus[k]
 
             if score > best_score:
                 best_score = score
                 best_idx = ci
-                best_covered = covered_mask
+                best_covered = covered
 
         if best_idx < 0:
             break
 
         cell = shadow_cells[best_idx]
-        cells_improved = int(np.sum(best_covered))
+        cells_improved = int(best_covered.size)
         reduction_km2 = cells_improved * cell_area_km2
         reduction_pct = (reduction_km2 / total_shadow_area * 100) if total_shadow_area > 0 else 0
 

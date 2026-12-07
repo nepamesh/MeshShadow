@@ -56,9 +56,14 @@ class DataStore:
         self._conn = None
 
     def initialize(self):
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=30)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
+        # WAL + NORMAL is crash-safe (only the last commits can be lost on
+        # power failure) and avoids an fsync on every MQTT packet commit.
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA temp_store=MEMORY")
+        self._conn.execute("PRAGMA cache_size=-32000")  # ~32 MB page cache
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(SCHEMA_SQL)
         self._migrate()
@@ -79,6 +84,33 @@ class DataStore:
                 "UPDATE nodes SET is_airborne = 1 WHERE altitude > ?", (config.AIRBORNE_ALTITUDE_M,))
             log.info("Migrated: added nodes.is_airborne, backfilled %d existing node(s) above %.0fm",
                       cur.rowcount, config.AIRBORNE_ALTITUDE_M)
+
+        # dead_zone_cells is gone: zones are matched geographically now, and
+        # numpy ints had been stored in it as BLOBs, so it grew without bound
+        # (hundreds of millions of rows). On a huge legacy DB, run
+        # tools/compact_db.py first: dropping it here would block startup.
+        tables = {r["name"] for r in self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if "dead_zone_cells" in tables:
+            log.info("Migrating: dropping obsolete dead_zone_cells table")
+            self._conn.execute("DROP TABLE dead_zone_cells")
+
+        # (pair, time) index serves the anomaly detector's per-pair lookups,
+        # and node_b_id is needed for node purges (`node_b_id IN (...)`).
+        self._conn.execute("DROP INDEX IF EXISTS idx_links_pair")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_links_pair_time "
+            "ON link_observations(node_a_id, node_b_id, timestamp)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_links_node_b ON link_observations(node_b_id)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_grid_elev_null ON coverage_grid(grid_row, grid_col) "
+            "WHERE elevation_m IS NULL")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_grid_shadow ON coverage_grid(shadow_score)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_anomaly_type_pair "
+            "ON anomaly_events(event_type, node_a_id, node_b_id, timestamp)")
 
     def _execute(self, sql, params=()):
         with self._lock:
@@ -102,23 +134,19 @@ class DataStore:
         if unknown:
             log.warning("upsert_node: ignoring unknown columns: %s", unknown)
             kwargs = {k: v for k, v in kwargs.items() if k in self._NODES_COLUMNS}
-        kwargs["last_seen"] = kwargs.get("last_seen", int(time.time()))
-        existing = self._fetchone("SELECT * FROM nodes WHERE node_id = ?", (node_id,))
-        if existing:
-            sets = []
-            vals = []
-            for k, v in kwargs.items():
-                if v is not None:
-                    sets.append(f"{k} = ?")
-                    vals.append(v)
-            if sets:
-                vals.append(node_id)
-                self._execute(f"UPDATE nodes SET {', '.join(sets)} WHERE node_id = ?", vals)
-        else:
-            cols = ["node_id"] + [k for k, v in kwargs.items() if v is not None]
-            placeholders = ", ".join(["?"] * len(cols))
-            vals = [node_id] + [v for v in kwargs.values() if v is not None]
-            self._execute(f"INSERT INTO nodes ({', '.join(cols)}) VALUES ({placeholders})", vals)
+        if kwargs.get("last_seen") is None:
+            kwargs["last_seen"] = int(time.time())
+        # Only non-None values are written, on insert and on update alike, so a
+        # partial packet never blanks out fields learned from an earlier one.
+        fields = {k: v for k, v in kwargs.items() if v is not None}
+        cols = ", ".join(["node_id"] + list(fields))
+        placeholders = ", ".join(["?"] * (len(fields) + 1))
+        updates = ", ".join(f"{k} = excluded.{k}" for k in fields)
+        self._execute(
+            f"INSERT INTO nodes ({cols}) VALUES ({placeholders}) "
+            f"ON CONFLICT(node_id) DO UPDATE SET {updates}",
+            [node_id] + list(fields.values()),
+        )
 
     def get_node(self, node_id: str):
         return self._fetchone("SELECT * FROM nodes WHERE node_id = ?", (node_id,))
@@ -276,6 +304,14 @@ class DataStore:
             (ts, event_type, desc, node_a, node_b),
         )
 
+    def recent_anomaly_exists(self, event_type: str, node_a: str, node_b: str, since_ts: int) -> bool:
+        return self._fetchone(
+            """SELECT 1 FROM anomaly_events
+               WHERE event_type = ? AND node_a_id IS ? AND node_b_id IS ? AND timestamp > ?
+               LIMIT 1""",
+            (event_type, node_a, node_b, since_ts),
+        ) is not None
+
     def get_pending_anomalies(self):
         return self._fetchall("SELECT * FROM anomaly_events WHERE notified = 0 ORDER BY timestamp")
 
@@ -392,6 +428,21 @@ class DataStore:
             "ORDER BY last_seen DESC"
         )
 
+    def get_link_counts_by_node(self, hours: int = 24) -> dict:
+        """`{node_id: observation_count}` over the window, counting either side of a link."""
+        cutoff = int(time.time()) - (hours * 3600)
+        rows = self._fetchall(
+            """SELECT node_id, SUM(c) AS c FROM (
+                   SELECT node_a_id AS node_id, COUNT(*) AS c FROM link_observations
+                   WHERE timestamp > ? GROUP BY node_a_id
+                   UNION ALL
+                   SELECT node_b_id AS node_id, COUNT(*) AS c FROM link_observations
+                   WHERE timestamp > ? AND node_b_id != node_a_id GROUP BY node_b_id
+               ) GROUP BY node_id""",
+            (cutoff, cutoff),
+        )
+        return {r["node_id"]: r["c"] for r in rows}
+
     def get_link_count_for_node(self, node_id: str, hours: int = 24):
         cutoff = int(time.time()) - (hours * 3600)
         row = self._fetchone(
@@ -437,14 +488,64 @@ class DataStore:
 
     # --- Shadow Mapper: Coverage Grid ---
 
-    def upsert_grid_cells_bulk(self, cells: list):
+    def replace_grid(self, cells):
+        """Swap in a whole new grid in one transaction.
+
+        `cells` is an iterable of (row, col, lat, lon, coverage, shadow,
+        obs_density, reachable, last_updated). Old cells are deleted first,
+        so a grid that shrinks leaves no stale rows behind. Elevation is
+        then filled from elevation_cache wherever a cell center was looked
+        up before.
+        """
+        with self._lock:
+            try:
+                self._conn.execute("DELETE FROM coverage_grid")
+                self._conn.executemany(
+                    """INSERT INTO coverage_grid
+                       (grid_row, grid_col, center_lat, center_lon, coverage_score, shadow_score,
+                        obs_density, reachable_nodes, obstructed_nodes, last_updated)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)""",
+                    cells,
+                )
+                self._conn.execute(
+                    """UPDATE coverage_grid SET elevation_m = (
+                           SELECT ec.elevation_m FROM elevation_cache ec
+                           WHERE ROUND(ec.latitude, 5) = ROUND(coverage_grid.center_lat, 5)
+                             AND ROUND(ec.longitude, 5) = ROUND(coverage_grid.center_lon, 5))
+                       WHERE elevation_m IS NULL""")
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def update_grid_scores(self, scores):
+        """Update scores in place for an unchanged grid, keeping elevation.
+
+        `scores` is an iterable of (coverage, shadow, obs_density, reachable,
+        last_updated, row, col).
+        """
+        with self._lock:
+            try:
+                self._conn.executemany(
+                    """UPDATE coverage_grid SET coverage_score = ?, shadow_score = ?,
+                       obs_density = ?, reachable_nodes = ?, last_updated = ?
+                       WHERE grid_row = ? AND grid_col = ?""",
+                    scores,
+                )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def get_grid_cells_missing_elevation(self, limit: int = 500):
+        return self._fetchall(
+            "SELECT grid_row, grid_col, center_lat, center_lon FROM coverage_grid "
+            "WHERE elevation_m IS NULL LIMIT ?", (limit,))
+
+    def set_grid_elevations(self, rows: list):
+        """`rows` is a list of (elevation_m, grid_row, grid_col)."""
         self._executemany(
-            """INSERT OR REPLACE INTO coverage_grid
-               (grid_row, grid_col, center_lat, center_lon, elevation_m,
-                coverage_score, shadow_score, obs_density, reachable_nodes, obstructed_nodes, last_updated)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            cells,
-        )
+            "UPDATE coverage_grid SET elevation_m = ? WHERE grid_row = ? AND grid_col = ?", rows)
 
     def get_grid_cells(self):
         return self._fetchall("SELECT * FROM coverage_grid ORDER BY grid_row, grid_col")
@@ -459,7 +560,8 @@ class DataStore:
 
     def get_shadow_cells(self, threshold: float = 0.6):
         return self._fetchall(
-            "SELECT * FROM coverage_grid WHERE shadow_score >= ? ORDER BY shadow_score DESC",
+            "SELECT center_lat, center_lon, shadow_score, elevation_m FROM coverage_grid "
+            "WHERE shadow_score >= ? ORDER BY shadow_score DESC",
             (threshold,),
         )
 
@@ -503,23 +605,12 @@ class DataStore:
         return self._fetchone("SELECT * FROM dead_zones WHERE LOWER(name) LIKE ?",
                                (f"%{name.lower()}%",))
 
-    def set_dead_zone_cells(self, zone_id: int, cells: list):
-        with self._lock:
-            self._conn.execute("DELETE FROM dead_zone_cells WHERE dead_zone_id = ?", (zone_id,))
-            self._conn.executemany(
-                "INSERT INTO dead_zone_cells (dead_zone_id, grid_row, grid_col) VALUES (?, ?, ?)",
-                [(zone_id, r, c) for r, c in cells],
-            )
-            self._conn.commit()
-
-    def get_dead_zone_cells(self, zone_id: int):
-        return self._fetchall(
-            """SELECT dzc.grid_row, dzc.grid_col, cg.center_lat, cg.center_lon, cg.shadow_score
-               FROM dead_zone_cells dzc
-               JOIN coverage_grid cg ON dzc.grid_row = cg.grid_row AND dzc.grid_col = cg.grid_col
-               WHERE dzc.dead_zone_id = ?""",
-            (zone_id,),
-        )
+    def prune_inactive_dead_zones(self, max_age_hours: int):
+        """Delete dead zones that have been inactive for longer than the window."""
+        cutoff = int(time.time()) - (max_age_hours * 3600)
+        cur = self._execute(
+            "DELETE FROM dead_zones WHERE active = 0 AND last_updated < ?", (cutoff,))
+        return cur.rowcount
 
     # --- Shadow Mapper: Placement Suggestions ---
 
@@ -905,6 +996,20 @@ class DataStore:
         self._execute("DELETE FROM device_metrics WHERE timestamp < ?", (cutoff,))
         self._execute("DELETE FROM weather_observations WHERE timestamp < ?", (cutoff,))
         self._execute("DELETE FROM traceroutes WHERE timestamp < ?", (cutoff,))
+
+    def cleanup_old_anomalies(self, max_age_days=30):
+        """Keep the alert history bounded; notified events past the window are dropped."""
+        cutoff = int(time.time()) - (max_age_days * 86400)
+        self._execute("DELETE FROM anomaly_events WHERE notified = 1 AND timestamp < ?", (cutoff,))
+
+    def optimize(self):
+        """Hourly housekeeping: return freed pages to the OS, refresh planner stats,
+        and keep the WAL from growing."""
+        with self._lock:
+            if self._conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2:  # INCREMENTAL
+                self._conn.execute("PRAGMA incremental_vacuum")
+            self._conn.execute("PRAGMA optimize")
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     def cleanup_out_of_region(self, center_lat: float, center_lon: float, radius_km: float):
         """Delete nodes outside the service area along with all their dependent rows."""

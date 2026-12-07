@@ -36,104 +36,103 @@ def detect_anomalies(store: DataStore, snr_stddev_threshold: float = 2.0,
                      min_observations: int = 20, lost_link_hours: int = 6):
     """Run a single anomaly-detection pass and insert findings into the DB.
 
-    Called periodically by the anomaly-detector thread in `main.py`. Idempotent
-    over time: callers handle deduplication via `anomalies.notified` flag.
+    Called periodically by the anomaly-detector thread in `main.py`. Each
+    (event type, pair) is inserted at most once per `lost_link_hours`.
     """
     now = int(time.time())
     h1 = now - 3600
-    h24 = now - (config.NODE_ACTIVE_HOURS * 3600)
+    # One alert per pair and event type per cooldown window. Without this the
+    # same fade/ducting/lost link is re-inserted (and re-posted) every pass.
+    cooldown_since = now - lost_link_hours * 3600
 
-    # Get all unique pairs with enough history
+    def insert_once(event_type, desc, node_a, node_b):
+        if store.recent_anomaly_exists(event_type, node_a, node_b, cooldown_since):
+            return False
+        store.insert_anomaly(now, event_type, desc, node_a, node_b)
+        return True
+
+    # Mean and variance per pair in a single aggregate pass (population
+    # variance = E[x^2] - E[x]^2), rather than re-reading every pair's samples.
     pairs = store._fetchall(
         """SELECT node_a_id, node_b_id,
-                  AVG(snr) as mean_snr,
-                  COUNT(*) as total_obs,
-                  SUM(CASE WHEN timestamp > ? THEN 1 ELSE 0 END) as recent_obs,
-                  AVG(CASE WHEN timestamp > ? THEN snr END) as recent_mean_snr
+                  AVG(snr) AS mean_snr,
+                  AVG(snr * snr) AS mean_sq_snr,
+                  COUNT(*) AS total_obs,
+                  SUM(CASE WHEN timestamp > ? THEN 1 ELSE 0 END) AS recent_obs,
+                  AVG(CASE WHEN timestamp > ? THEN snr END) AS recent_mean_snr
            FROM link_observations
            WHERE snr IS NOT NULL
            GROUP BY node_a_id, node_b_id
            HAVING total_obs >= ?""",
         (h1, h1, min_observations),
     )
+    last_seen = {n["node_id"]: n["last_seen"] for n in store.get_active_nodes(hours=1)}
 
     for pair in pairs:
         node_a = pair["node_a_id"]
         node_b = pair["node_b_id"]
 
-        # Compute stddev
-        obs = store._fetchall(
-            "SELECT snr FROM link_observations WHERE node_a_id = ? AND node_b_id = ? AND snr IS NOT NULL",
-            (node_a, node_b),
-        )
-        if len(obs) < min_observations:
-            continue
-
-        snrs = [o["snr"] for o in obs]
-        mean = sum(snrs) / len(snrs)
-        variance = sum((x - mean) ** 2 for x in snrs) / len(snrs)
-        stddev = math.sqrt(variance) if variance > 0 else 0
-
-        if stddev == 0:
+        mean = pair["mean_snr"]
+        variance = max(0.0, pair["mean_sq_snr"] - mean * mean)
+        stddev = math.sqrt(variance)
+        if stddev < 1e-9:
             continue
 
         recent_mean = pair["recent_mean_snr"]
         if recent_mean is None:
-            # No recent observations — check for lost link
-            if pair["recent_obs"] == 0:
-                # Check both nodes are still active
-                node_a_data = store.get_node(node_a)
-                node_b_data = store.get_node(node_b)
-                if (node_a_data and node_a_data["last_seen"] > h1 and
-                        node_b_data and node_b_data["last_seen"] > h1):
-                    store.insert_anomaly(
-                        now, "lost_link",
-                        f"Link {node_a} <-> {node_b} has had no observations in the last hour, "
-                        f"but both nodes are active. Historical avg SNR: {mean:.1f} dB",
-                        node_a, node_b,
-                    )
+            # No recent observations: lost link, if both nodes are still active
+            if pair["recent_obs"] == 0 and node_a in last_seen and node_b in last_seen:
+                insert_once(
+                    "lost_link",
+                    f"Link {node_a} <-> {node_b} has had no observations in the last hour, "
+                    f"but both nodes are active. Historical avg SNR: {mean:.1f} dB",
+                    node_a, node_b,
+                )
             continue
 
         deviation = (recent_mean - mean) / stddev
 
         if deviation > snr_stddev_threshold:
-            store.insert_anomaly(
-                now, "ducting",
+            if insert_once(
+                "ducting",
                 f"Link {node_a} <-> {node_b} SNR is unusually HIGH: "
                 f"{recent_mean:.1f} dB (historical mean: {mean:.1f} dB, +{deviation:.1f}σ). "
                 f"Possible atmospheric ducting or enhanced propagation.",
                 node_a, node_b,
-            )
-            log.info("Anomaly: ducting on %s <-> %s (%.1fσ)", node_a, node_b, deviation)
+            ):
+                log.info("Anomaly: ducting on %s <-> %s (%.1fσ)", node_a, node_b, deviation)
 
         elif deviation < -snr_stddev_threshold:
-            store.insert_anomaly(
-                now, "fade",
+            if insert_once(
+                "fade",
                 f"Link {node_a} <-> {node_b} SNR is unusually LOW: "
                 f"{recent_mean:.1f} dB (historical mean: {mean:.1f} dB, {deviation:.1f}σ). "
                 f"Possible interference or atmospheric fade.",
                 node_a, node_b,
-            )
-            log.info("Anomaly: fade on %s <-> %s (%.1fσ)", node_a, node_b, deviation)
+            ):
+                log.info("Anomaly: fade on %s <-> %s (%.1fσ)", node_a, node_b, deviation)
 
-    # Check for new long-range links
+    # New long-range links: one row per pair (latest observation), using the
+    # (node_a_id, node_b_id, timestamp) index for the history check.
     new_links = store._fetchall(
-        """SELECT node_a_id, node_b_id, snr, distance_km, timestamp
-           FROM link_observations
-           WHERE timestamp > ? AND distance_km > 10
+        """SELECT lo.node_a_id, lo.node_b_id, lo.snr, lo.distance_km, MAX(lo.timestamp) AS timestamp
+           FROM link_observations lo
+           WHERE lo.timestamp > ? AND lo.distance_km > 10
            AND NOT EXISTS (
                SELECT 1 FROM link_observations lo2
-               WHERE lo2.node_a_id = link_observations.node_a_id
-               AND lo2.node_b_id = link_observations.node_b_id
+               WHERE lo2.node_a_id = lo.node_a_id
+               AND lo2.node_b_id = lo.node_b_id
                AND lo2.timestamp <= ?
-           )""",
+           )
+           GROUP BY lo.node_a_id, lo.node_b_id""",
         (h1, h1),
     )
     for link in new_links:
-        store.insert_anomaly(
-            now, "new_link",
+        snr = f"{link['snr']:.1f} dB" if link["snr"] is not None else "n/a"
+        insert_once(
+            "new_link",
             f"New long-range link detected: {link['node_a_id']} <-> {link['node_b_id']} "
-            f"at {link['distance_km']:.1f} km, SNR: {link['snr']:.1f} dB",
+            f"at {link['distance_km']:.1f} km, SNR: {snr}",
             link["node_a_id"], link["node_b_id"],
         )
 

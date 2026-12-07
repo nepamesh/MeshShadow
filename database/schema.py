@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS link_observations (
     FOREIGN KEY (weather_id) REFERENCES weather_observations(id)
 );
 CREATE INDEX IF NOT EXISTS idx_links_time ON link_observations(timestamp);
-CREATE INDEX IF NOT EXISTS idx_links_pair ON link_observations(node_a_id, node_b_id);
+CREATE INDEX IF NOT EXISTS idx_links_pair_time ON link_observations(node_a_id, node_b_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_links_node_b ON link_observations(node_b_id);
 
 CREATE TABLE IF NOT EXISTS weather_observations (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -129,14 +130,6 @@ CREATE TABLE IF NOT EXISTS dead_zones (
     first_detected  INTEGER NOT NULL,
     last_updated    INTEGER NOT NULL,
     active          INTEGER NOT NULL DEFAULT 1
-);
-
-CREATE TABLE IF NOT EXISTS dead_zone_cells (
-    dead_zone_id    INTEGER NOT NULL,
-    grid_row        INTEGER NOT NULL,
-    grid_col        INTEGER NOT NULL,
-    FOREIGN KEY (dead_zone_id) REFERENCES dead_zones(id),
-    PRIMARY KEY (dead_zone_id, grid_row, grid_col)
 );
 
 CREATE TABLE IF NOT EXISTS placement_suggestions (

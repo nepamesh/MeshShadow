@@ -74,9 +74,12 @@ class ElevationFetcher:
                         lat = result["location"]["lat"]
                         lon = result["location"]["lng"]
                         elev = result["elevation"]
-                        if elev is not None:
-                            results[(round(lat, 5), round(lon, 5))] = elev
-                            cache_batch.append((lat, lon, elev))
+                        if elev is None:
+                            # SRTM has no data over open water: that's sea level.
+                            # Caching it stops the same points being re-requested.
+                            elev = 0.0
+                        results[(round(lat, 5), round(lon, 5))] = elev
+                        cache_batch.append((lat, lon, elev))
                     if cache_batch:
                         self.store.cache_elevations_bulk(cache_batch)
                     log.debug("Fetched %d elevations (batch %d-%d)",
@@ -90,41 +93,34 @@ class ElevationFetcher:
 
         return results
 
-    def fetch_grid_elevations(self, store: DataStore, grid_meta: dict, batch_limit: int = 0):
+    def fetch_grid_elevations(self, store: DataStore, grid_meta: dict, batch_limit: int = 500):
         """Progressively populate `coverage_grid.elevation_m` for cells missing it.
 
         Called by the elevation-fetcher background thread. `batch_limit` caps
         how many cells are fetched per invocation so the API rate limit is
-        respected across runs.
+        respected across runs. Returns the number of cells updated; 0 means
+        either every cell has an elevation or the API gave nothing back.
         """
         if not grid_meta:
-            return
+            return 0
 
-        cells = store.get_grid_cells()
-        need_elev = [(c["center_lat"], c["center_lon"]) for c in cells if c["elevation_m"] is None]
+        cells = store.get_grid_cells_missing_elevation(limit=batch_limit or 500)
+        if not cells:
+            log.debug("All grid cell elevations already cached")
+            return 0
 
-        if not need_elev:
-            log.info("All grid cell elevations already cached")
-            return
+        log.info("Fetching elevations for %d grid cells", len(cells))
+        elevations = self.fetch_elevations([(c["center_lat"], c["center_lon"]) for c in cells])
 
-        if batch_limit > 0:
-            need_elev = need_elev[:batch_limit]
-
-        log.info("Fetching elevations for %d grid cells", len(need_elev))
-        elevations = self.fetch_elevations(need_elev)
-
-        updated = 0
+        updates = []
         for cell in cells:
-            if cell["elevation_m"] is not None:
-                continue
             key = (round(cell["center_lat"], 5), round(cell["center_lon"], 5))
             if key in elevations:
-                store._execute(
-                    "UPDATE coverage_grid SET elevation_m = ? WHERE grid_row = ? AND grid_col = ?",
-                    (elevations[key], cell["grid_row"], cell["grid_col"]),
-                )
-                updated += 1
-        log.info("Updated %d grid cells with elevation data", updated)
+                updates.append((elevations[key], cell["grid_row"], cell["grid_col"]))
+        if updates:
+            store.set_grid_elevations(updates)
+        log.info("Updated %d grid cells with elevation data", len(updates))
+        return len(updates)
 
 
 def check_line_of_sight(node_lat, node_lon, node_elev, cell_lat, cell_lon, cell_elev,

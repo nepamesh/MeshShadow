@@ -39,16 +39,26 @@ def compute_bounding_box(nodes: list, padding_km: float):
     return (min_lat - pad_lat, max_lat + pad_lat, min_lon - pad_lon, max_lon + pad_lon)
 
 
-def build_grid_params(bbox, cell_size_m: int):
+def build_grid_params(bbox, cell_size_m: int, ref_lat: float = None):
+    """Grid covering `bbox`, snapped to a fixed global lattice.
+
+    Cell spacing comes from `ref_lat` (the configured mesh center), not the
+    bbox, and the origin is snapped to a multiple of that spacing. So when
+    nodes come and go and the bbox shifts, existing cell centers stay put:
+    elevations cached for them keep hitting instead of being re-fetched.
+    """
     min_lat, max_lat, min_lon, max_lon = bbox
-    center_lat = (min_lat + max_lat) / 2.0
+    if ref_lat is None:
+        ref_lat = config.MESH_CENTER_LAT
     dlat = cell_size_m / 111320.0
-    dlon = cell_size_m / (111320.0 * math.cos(math.radians(center_lat)))
-    rows = max(1, int((max_lat - min_lat) / dlat))
-    cols = max(1, int((max_lon - min_lon) / dlon))
+    dlon = cell_size_m / (111320.0 * math.cos(math.radians(ref_lat)))
+    min_lat = math.floor(min_lat / dlat) * dlat
+    min_lon = math.floor(min_lon / dlon) * dlon
+    rows = max(1, math.ceil((max_lat - min_lat) / dlat))
+    cols = max(1, math.ceil((max_lon - min_lon) / dlon))
     return {
-        "min_lat": min_lat, "max_lat": max_lat,
-        "min_lon": min_lon, "max_lon": max_lon,
+        "min_lat": min_lat, "max_lat": min_lat + rows * dlat,
+        "min_lon": min_lon, "max_lon": min_lon + cols * dlon,
         "dlat": dlat, "dlon": dlon,
         "rows": rows, "cols": cols,
         "cell_size_m": cell_size_m,
@@ -69,18 +79,21 @@ def calculate_coverage_scores(grid, nodes: list, max_range_km: float, store: Dat
     coverage = np.zeros((rows, cols), dtype=np.float64)
     reachable = np.zeros((rows, cols), dtype=np.int32)
 
+    link_counts = store.get_link_counts_by_node(hours=config.NODE_ACTIVE_HOURS)
+    cos_lat_centers = np.cos(np.radians(lat_centers))
+
     for node in nodes:
         n_lat = node["latitude"]
         n_lon = node["longitude"]
 
-        obs_count = store.get_link_count_for_node(node["node_id"], hours=config.NODE_ACTIVE_HOURS)
+        obs_count = link_counts.get(node["node_id"], 0)
         # Reliability boosts score but floor is 0.5 — a node with GPS position
         # exists at this location and provides coverage regardless of observations
         reliability = min(1.0, 0.5 + obs_count / 100.0)
 
         dlat = np.radians(lat_centers - n_lat)
         dlon = np.radians(lon_centers - n_lon)
-        a = np.sin(dlat / 2) ** 2 + math.cos(math.radians(n_lat)) * np.cos(np.radians(lat_centers)) * np.sin(dlon / 2) ** 2
+        a = np.sin(dlat / 2) ** 2 + math.cos(math.radians(n_lat)) * cos_lat_centers * np.sin(dlon / 2) ** 2
         dist_km = EARTH_RADIUS_KM * 2 * np.arctan2(np.sqrt(a), np.sqrt(1 - a))
 
         in_range = dist_km <= max_range_km
@@ -159,18 +172,34 @@ _last_fingerprint = None
 
 
 def _compute_fingerprint(nodes, store):
-    """Hash node positions + link count to detect meaningful changes."""
+    """Hash node positions + the set of observed link pairs.
+
+    Raw link counts change on nearly every packet, so they would force a full
+    recalc every interval; the set of pairs only changes when the topology does.
+    """
     parts = []
     for n in sorted(nodes, key=lambda x: x["node_id"]):
         # Round to ~100m precision — small GPS jitter shouldn't trigger recalc
         parts.append(f"{n['node_id']}:{round(n['latitude'], 3)}:{round(n['longitude'], 3)}")
-    # Include link observation count (affects observation density)
-    link_count = store._fetchone(
-        "SELECT COUNT(*) as c FROM link_observations WHERE timestamp > ?",
+    pairs = store._fetchall(
+        "SELECT DISTINCT node_a_id, node_b_id FROM link_observations WHERE timestamp > ? "
+        "ORDER BY node_a_id, node_b_id",
         (int(time.time()) - (config.NODE_ACTIVE_HOURS * 3600),))
-    parts.append(f"links:{link_count['c'] if link_count else 0}")
+    parts.extend(f"{p['node_a_id']}>{p['node_b_id']}" for p in pairs)
     raw = "|".join(parts)
     return hashlib.md5(raw.encode()).hexdigest()
+
+
+def _same_geometry(meta, grid, store) -> bool:
+    """True if the stored grid has exactly this geometry and no stale cells."""
+    if not meta:
+        return False
+    if (meta["rows"], meta["cols"], meta["cell_size_m"]) != (grid["rows"], grid["cols"], grid["cell_size_m"]):
+        return False
+    if abs(meta["min_lat"] - grid["min_lat"]) > 1e-9 or abs(meta["min_lon"] - grid["min_lon"]) > 1e-9:
+        return False
+    count = store._fetchone("SELECT COUNT(*) AS c FROM coverage_grid")["c"]
+    return count == grid["rows"] * grid["cols"]
 
 
 def recalculate(store: DataStore, cell_size_m: int, padding_km: float, max_range_km: float):
@@ -203,38 +232,41 @@ def recalculate(store: DataStore, cell_size_m: int, padding_km: float, max_range
         grid = build_grid_params(bbox, cell_size_m * scale)
         log.info("Adjusted grid: %d rows x %d cols", grid["rows"], grid["cols"])
 
-    store.save_grid_metadata(
-        bbox[0], bbox[1], bbox[2], bbox[3],
-        grid["cell_size_m"], grid["rows"], grid["cols"],
-    )
+    same_geometry = _same_geometry(store.get_grid_metadata(), grid, store)
 
     coverage, reachable = calculate_coverage_scores(grid, nodes, max_range_km, store)
     obs_density = calculate_observation_density(grid, store)
     shadow = calculate_shadow_scores(coverage, obs_density, reachable)
 
-    lat_centers, lon_centers = grid_cell_centers(grid)
-
-    # Persist to database in batches
     now = int(time.time())
-    batch = []
-    for r in range(grid["rows"]):
-        for c in range(grid["cols"]):
-            batch.append((
-                r, c,
-                float(lat_centers[r, c]), float(lon_centers[r, c]),
-                None,  # elevation filled later
-                float(coverage[r, c]),
-                float(shadow[r, c]),
-                int(obs_density[r, c]),
-                int(reachable[r, c]),
-                0,  # obstructed_nodes filled by terrain analysis
-                now,
-            ))
-            if len(batch) >= 5000:
-                store.upsert_grid_cells_bulk(batch)
-                batch = []
-    if batch:
-        store.upsert_grid_cells_bulk(batch)
+    rows, cols = grid["rows"], grid["cols"]
+    col_idx = list(range(cols))
+
+    if same_geometry:
+        # Same cells as last time: update scores in place, keeping fetched elevations.
+        def score_rows():
+            for r in range(rows):
+                yield from zip(coverage[r].tolist(), shadow[r].tolist(),
+                               obs_density[r].tolist(), reachable[r].tolist(),
+                               [now] * cols, [r] * cols, col_idx)
+        store.update_grid_scores(score_rows())
+    else:
+        lat_centers, lon_centers = grid_cell_centers(grid)
+
+        def cell_rows():
+            for r in range(rows):
+                yield from zip([r] * cols, col_idx,
+                               lat_centers[r].tolist(), lon_centers[r].tolist(),
+                               coverage[r].tolist(), shadow[r].tolist(),
+                               obs_density[r].tolist(), reachable[r].tolist(),
+                               [now] * cols)
+        store.replace_grid(cell_rows())
+        del lat_centers, lon_centers
+
+    store.save_grid_metadata(
+        grid["min_lat"], grid["max_lat"], grid["min_lon"], grid["max_lon"],
+        grid["cell_size_m"], grid["rows"], grid["cols"],
+    )
 
     elapsed = time.time() - start
     log.info("Coverage recalculation complete in %.1fs: %d cells, avg coverage=%.2f, avg shadow=%.2f",
@@ -242,7 +274,7 @@ def recalculate(store: DataStore, cell_size_m: int, padding_km: float, max_range
              float(coverage.mean()), float(shadow.mean()))
 
     # Free large arrays to prevent OOM
-    del coverage, shadow, obs_density, reachable, lat_centers, lon_centers
+    del coverage, shadow, obs_density, reachable
     gc.collect()
 
     _last_fingerprint = fingerprint

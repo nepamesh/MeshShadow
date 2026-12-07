@@ -1,3 +1,4 @@
+import threading
 import time
 from flask import Blueprint, render_template, current_app, jsonify, Response, request, make_response
 
@@ -16,6 +17,54 @@ from analysis.spof import find_spof_nodes
 import config
 
 bp = Blueprint("main", __name__)
+
+
+# --- Render cache ---
+# Folium maps and matplotlib charts are rebuilt from tens of thousands of grid
+# rows; the underlying data only changes every few minutes, so repeat requests
+# (and crawlers) are served from memory for a short TTL.
+
+_render_cache = {}
+_render_locks = {}
+_render_cache_guard = threading.Lock()
+_RENDER_CACHE_MAX = 64
+
+
+def _cached(key, ttl, build):
+    now = time.time()
+    hit = _render_cache.get(key)
+    if hit and hit[0] > now:
+        return hit[1]
+    with _render_cache_guard:
+        lock = _render_locks.setdefault(key, threading.Lock())
+    with lock:  # only one thread builds a given key; the others wait for it
+        hit = _render_cache.get(key)
+        if hit and hit[0] > time.time():
+            return hit[1]
+        value = build()
+        with _render_cache_guard:
+            if len(_render_cache) >= _RENDER_CACHE_MAX:
+                expired = [k for k, v in _render_cache.items() if v[0] <= time.time()]
+                for k in expired or list(_render_cache)[:_RENDER_CACHE_MAX // 2]:
+                    _render_cache.pop(k, None)
+                    if k != key:
+                        _render_locks.pop(k, None)
+            if len(_render_locks) > _RENDER_CACHE_MAX * 4:
+                for k in [k for k in _render_locks if k not in _render_cache and k != key]:
+                    _render_locks.pop(k, None)
+            _render_cache[key] = (time.time() + ttl, value)
+        return value
+
+
+def _png(key, build):
+    """Serve a chart PNG through the cache; `build` returns a BytesIO or None."""
+    def _bytes():
+        buf = build()
+        return buf.getvalue() if buf else None
+    data = _cached(key, config.CACHE_TTL_CHART, _bytes)
+    if not data:
+        return "No data", 404
+    return Response(data, mimetype="image/png")
 
 
 @bp.route("/theme.css")
@@ -86,7 +135,7 @@ def map_page():
 def map_data():
     store = _store()
     hours = safe_int(request_arg("hours"), 168)
-    html = generate_propagation_map(store, hours)
+    html = _cached(("map", hours), config.CACHE_TTL_MAP, lambda: generate_propagation_map(store, hours))
     return Response(html, mimetype="text/html")
 
 
@@ -140,37 +189,29 @@ def api_links():
 @bp.route("/api/chart/snr/<node_a>/<node_b>")
 def api_chart_snr(node_a, node_b):
     hours = safe_int(request_arg("hours"), 24)
-    buf = chart_snr_history(_store(), node_a, node_b, hours)
-    if not buf:
-        return "No data", 404
-    return Response(buf.getvalue(), mimetype="image/png")
+    store = _store()
+    return _png(("chart_snr_history", node_a, node_b, hours), lambda: chart_snr_history(store, node_a, node_b, hours))
 
 
 @bp.route("/api/chart/activity")
 def api_chart_activity():
     hours = safe_int(request_arg("hours"), 24)
-    buf = chart_network_activity(_store(), hours)
-    if not buf:
-        return "No data", 404
-    return Response(buf.getvalue(), mimetype="image/png")
+    store = _store()
+    return _png(("chart_network_activity", hours), lambda: chart_network_activity(store, hours))
 
 
 @bp.route("/api/chart/battery/<node_id>")
 def api_chart_battery(node_id):
     hours = safe_int(request_arg("hours"), 48)
-    buf = chart_node_battery(_store(), node_id, hours)
-    if not buf:
-        return "No data", 404
-    return Response(buf.getvalue(), mimetype="image/png")
+    store = _store()
+    return _png(("chart_node_battery", node_id, hours), lambda: chart_node_battery(store, node_id, hours))
 
 
 @bp.route("/api/chart/weather")
 def api_chart_weather():
     hours = safe_int(request_arg("hours"), 168)
-    buf = chart_weather_correlation(_store(), hours)
-    if not buf:
-        return "No data", 404
-    return Response(buf.getvalue(), mimetype="image/png")
+    store = _store()
+    return _png(("chart_weather_correlation", hours), lambda: chart_weather_correlation(store, hours))
 
 
 def request_arg(name, default=None):
@@ -186,7 +227,8 @@ def shadow_map_page():
 
 @bp.route("/shadows/data")
 def shadow_map_data():
-    html = generate_shadow_map(_store())
+    store = _store()
+    html = _cached(("shadow_map",), config.CACHE_TTL_MAP, lambda: generate_shadow_map(store))
     return Response(html, mimetype="text/html")
 
 
@@ -249,35 +291,27 @@ def api_shadow_evaluate():
 @bp.route("/api/shadow/chart/coverage")
 def api_shadow_chart_coverage():
     days = safe_int(request.args.get("days"), 30, max_val=365)
-    buf = chart_coverage_timeline(_store(), days)
-    if not buf:
-        return "No data", 404
-    return Response(buf.getvalue(), mimetype="image/png")
+    store = _store()
+    return _png(("chart_coverage_timeline", days), lambda: chart_coverage_timeline(store, days))
 
 
 @bp.route("/api/shadow/chart/breakdown")
 def api_shadow_chart_breakdown():
-    buf = chart_coverage_breakdown(_store())
-    if not buf:
-        return "No data", 404
-    return Response(buf.getvalue(), mimetype="image/png")
+    store = _store()
+    return _png(("chart_coverage_breakdown",), lambda: chart_coverage_breakdown(store))
 
 
 @bp.route("/api/shadow/chart/evolution")
 def api_shadow_chart_evolution():
     days = safe_int(request.args.get("days"), 30, max_val=365)
-    buf = chart_dead_zone_evolution(_store(), days)
-    if not buf:
-        return "No data", 404
-    return Response(buf.getvalue(), mimetype="image/png")
+    store = _store()
+    return _png(("chart_dead_zone_evolution", days), lambda: chart_dead_zone_evolution(store, days))
 
 
 @bp.route("/api/shadow/chart/overview")
 def api_shadow_chart_overview():
-    buf = chart_shadow_overview(_store())
-    if not buf:
-        return "No data", 404
-    return Response(buf.getvalue(), mimetype="image/png")
+    store = _store()
+    return _png(("chart_shadow_overview",), lambda: chart_shadow_overview(store))
 
 
 # --- Black Hole Detection Pages ---

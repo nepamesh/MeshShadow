@@ -92,7 +92,7 @@ Meshtastic broker ── MQTT ──▶ MQTTSubscriber._on_message
 ```
 link_observations + nodes  ──▶  detect_anomalies          ──▶ anomalies
 nodes + grid + elevation   ──▶  recalculate (coverage)    ──▶ coverage_grid (shadow_score)
-coverage_grid              ──▶  detect/update_dead_zones  ──▶ dead_zones + dead_zone_cells
+coverage_grid              ──▶  detect/update_dead_zones  ──▶ dead_zones
 coverage_grid + nodes      ──▶  suggest_placements        ──▶ placement_suggestions
 packet_observations + traceroutes ─▶ run_black_hole_detection ─▶ blackhole_detections
 coverage_grid + dead_zones ──▶  run_snapshot_taker        ──▶ coverage_snapshots
@@ -116,7 +116,7 @@ Full DDL lives in `database/schema.py`. Key tables:
 - **`packet_observations`** — one row per received MeshPacket envelope, regardless of portnum. Source of truth for the black-hole detector (hop_start/hop_limit, relay_node, via_mqtt, channel).
 - **`weather_observations`** — periodic Open-Meteo samples.
 - **`coverage_grid`** — per-cell shadow score and elevation. Sized by `GRID_CELL_SIZE_M`, `GRID_PADDING_KM`, mesh extent.
-- **`dead_zones`** + **`dead_zone_cells`** — persisted shadow regions with stable ids; reconciled on each coverage pass via cell overlap (>30% → same zone, update in place; otherwise → new zone or deactivate).
+- **`dead_zones`** — persisted shadow regions with stable ids; reconciled on each coverage pass geographically (nearest active zone whose center lies within either zone's equivalent radius, areas within 4x → same zone, update in place; otherwise → new zone or deactivate). Inactive zones are pruned by hourly maintenance after `STALE_NODE_DAYS`.
 - **`placement_suggestions`** — replaced wholesale on each coverage pass.
 - **`anomalies`** / **`blackhole_detections`** — append-only event tables with a `notified` flag for Discord dedup.
 - **`coverage_snapshots`** — hourly rollup for the coverage-over-time chart.

@@ -81,14 +81,6 @@ def generate_shadow_map(store: DataStore):
     if dead_zones:
         dz_group = folium.FeatureGroup(name="Dead Zones", show=True)
         for dz in dead_zones:
-            dz_cells = store.get_dead_zone_cells(dz["id"])
-            if not dz_cells:
-                continue
-
-            # Create boundary polygon from cell positions
-            lats = [c["center_lat"] for c in dz_cells]
-            lons = [c["center_lon"] for c in dz_cells]
-
             # Draw a circle marker at center with radius proportional to area
             import math
             radius_m = math.sqrt(dz["area_km2"] * 1e6 / math.pi)

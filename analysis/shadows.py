@@ -6,9 +6,10 @@ components on the boolean mask, filters out blobs smaller than `min_cells`,
 and emits one zone record per surviving component.
 
 `update_dead_zones` is the upsert path: it matches each newly detected zone
-against the most-overlapping existing zone (>30% cell overlap → considered
-the same zone, updated in place). Existing zones with no match are deactivated
-rather than deleted, so historical references stay valid.
+to the nearest active zone whose center lies within a radius of either zone
+(geographic matching, so it survives the grid being rebuilt with shifted
+row/col indices), updating it in place. Existing zones with no match are
+deactivated rather than deleted; hourly maintenance prunes old inactive ones.
 
 Zone names follow the pattern "<compass-dir> Shadow (<distance>mi)" relative
 to the mesh center, with " #2", " #3" suffixes for collisions.
@@ -77,7 +78,7 @@ def name_dead_zone(center_lat, center_lon, mesh_center_lat, mesh_center_lon, exi
 def detect_dead_zones(store: DataStore, shadow_threshold: float, min_cells: int):
     """Find connected dead-zone blobs on the current shadow grid.
 
-    Returns a list of dicts (`cells`, `cell_count`, `area_km2`, `center_lat/lon`,
+    Returns a list of dicts (`cell_count`, `area_km2`, `center_lat/lon`,
     `avg_shadow`, `max_shadow`) sorted by area descending. Pure read — does
     not write to the database; `update_dead_zones` handles persistence.
     """
@@ -88,21 +89,25 @@ def detect_dead_zones(store: DataStore, shadow_threshold: float, min_cells: int)
     rows = grid_meta["rows"]
     cols = grid_meta["cols"]
 
-    # Memory-efficient: only fetch the 3 columns we need, not full rows
+    # Memory-efficient: only fetch the columns we need, not full rows
     shadow_data = store.get_grid_shadow_scores()
     if not shadow_data:
         return []
 
-    shadow_grid = np.zeros((rows, cols), dtype=np.float32)
-    lat_grid = np.zeros((rows, cols), dtype=np.float32)
-    lon_grid = np.zeros((rows, cols), dtype=np.float32)
-    for r, c, score, lat, lon in shadow_data:
-        if 0 <= r < rows and 0 <= c < cols:
-            shadow_grid[r, c] = score
-            lat_grid[r, c] = lat
-            lon_grid[r, c] = lon
+    arr = np.asarray(shadow_data, dtype=np.float64)
     del shadow_data
-    gc.collect()
+    r_idx = arr[:, 0].astype(np.int64)
+    c_idx = arr[:, 1].astype(np.int64)
+    ok = (r_idx >= 0) & (r_idx < rows) & (c_idx >= 0) & (c_idx < cols)
+    r_idx, c_idx, arr = r_idx[ok], c_idx[ok], arr[ok]
+
+    shadow_grid = np.zeros((rows, cols), dtype=np.float32)
+    lat_grid = np.zeros((rows, cols), dtype=np.float64)
+    lon_grid = np.zeros((rows, cols), dtype=np.float64)
+    shadow_grid[r_idx, c_idx] = arr[:, 2]
+    lat_grid[r_idx, c_idx] = arr[:, 3]
+    lon_grid[r_idx, c_idx] = arr[:, 4]
+    del arr, r_idx, c_idx
 
     is_shadow = shadow_grid >= shadow_threshold
     labeled, num_features = ndimage.label(is_shadow)
@@ -110,29 +115,30 @@ def detect_dead_zones(store: DataStore, shadow_threshold: float, min_cells: int)
     cell_area_km2 = (grid_meta["cell_size_m"] / 1000.0) ** 2
     zones = []
 
-    for zone_label in range(1, num_features + 1):
-        zone_mask = labeled == zone_label
-        zone_cells = list(zip(*np.where(zone_mask)))
+    if num_features:
+        # Per-label statistics in one pass each, instead of a full-grid mask per label.
+        flat_labels = labeled.ravel()
+        n = num_features + 1
+        counts = np.bincount(flat_labels, minlength=n)
+        shadow_sum = np.bincount(flat_labels, weights=shadow_grid.ravel(), minlength=n)
+        has_pos = (lat_grid.ravel() != 0)
+        pos_counts = np.bincount(flat_labels, weights=has_pos, minlength=n)
+        lat_sum = np.bincount(flat_labels, weights=lat_grid.ravel(), minlength=n)
+        lon_sum = np.bincount(flat_labels, weights=lon_grid.ravel(), minlength=n)
+        max_shadow = ndimage.maximum(shadow_grid, labeled, index=np.arange(1, n))
 
-        if len(zone_cells) < min_cells:
-            continue
-
-        shadow_values = [float(shadow_grid[r, c]) for r, c in zone_cells]
-        lats = [float(lat_grid[r, c]) for r, c in zone_cells if lat_grid[r, c] != 0]
-        lons = [float(lon_grid[r, c]) for r, c in zone_cells if lon_grid[r, c] != 0]
-
-        if not lats:
-            continue
-
-        zones.append({
-            "cells": [(r, c) for r, c in zone_cells],
-            "cell_count": len(zone_cells),
-            "area_km2": len(zone_cells) * cell_area_km2,
-            "center_lat": sum(lats) / len(lats),
-            "center_lon": sum(lons) / len(lons),
-            "avg_shadow": sum(shadow_values) / len(shadow_values),
-            "max_shadow": max(shadow_values),
-        })
+        for zone_label in range(1, n):
+            count = int(counts[zone_label])
+            if count < min_cells or pos_counts[zone_label] == 0:
+                continue
+            zones.append({
+                "cell_count": count,
+                "area_km2": count * cell_area_km2,
+                "center_lat": float(lat_sum[zone_label] / pos_counts[zone_label]),
+                "center_lon": float(lon_sum[zone_label] / pos_counts[zone_label]),
+                "avg_shadow": float(shadow_sum[zone_label] / count),
+                "max_shadow": float(max_shadow[zone_label - 1]),
+            })
 
     del shadow_grid, lat_grid, lon_grid, labeled
     gc.collect()
@@ -143,49 +149,52 @@ def detect_dead_zones(store: DataStore, shadow_threshold: float, min_cells: int)
     return zones
 
 
-def _zones_overlap(cells_a, cells_b):
-    """Fraction of cells_a that also appear in cells_b (asymmetric Jaccard-ish)."""
-    set_a = set(cells_a)
-    set_b = set(cells_b)
-    intersection = len(set_a & set_b)
-    if not set_a:
-        return 0.0
-    return intersection / len(set_a)
+def _zone_radius_km(area_km2: float) -> float:
+    return math.sqrt(max(area_km2, 0.0) / math.pi)
+
+
+def _match_score(new_zone, existing_zone):
+    """Distance between centers if the zones plausibly are the same region, else None.
+
+    Same region = the centers are within the larger of the two zones' equivalent
+    radii, and the areas are within 4x of each other.
+    """
+    dist = _distance_km(new_zone["center_lat"], new_zone["center_lon"],
+                        existing_zone["center_lat"], existing_zone["center_lon"])
+    reach = max(_zone_radius_km(new_zone["area_km2"]), _zone_radius_km(existing_zone["area_km2"]))
+    a, b = new_zone["area_km2"], existing_zone["area_km2"]
+    if dist > reach or min(a, b) <= 0 or max(a, b) / min(a, b) > 4:
+        return None
+    return dist
 
 
 def update_dead_zones(store: DataStore, shadow_threshold: float, min_cells: int,
                        mesh_center_lat: float, mesh_center_lon: float):
-    """Reconcile freshly detected zones with stored ones.
+    """Reconcile freshly detected zones with the stored active ones.
 
-    For each newly detected zone, find the existing active zone with the
-    highest cell-overlap. If overlap >30% → update that zone in place
-    (preserves id and name). Otherwise insert a new zone with a generated
-    name. Existing active zones with no match are deactivated.
+    Each new zone is matched to the closest unmatched active zone that covers
+    the same region (see `_match_score`) and updated in place, which keeps its
+    id and name. Otherwise a new zone is inserted with a generated name.
+    Active zones with no match are deactivated.
     """
     new_zones = detect_dead_zones(store, shadow_threshold, min_cells)
-    existing = store.get_dead_zones(active_only=False)
-
-    existing_cell_map = {}
-    for ez in existing:
-        ez_cells = store.get_dead_zone_cells(ez["id"])
-        existing_cell_map[ez["id"]] = [(c["grid_row"], c["grid_col"]) for c in ez_cells]
+    existing = store.get_dead_zones(active_only=True)
 
     matched_existing = set()
     existing_names = [e["name"] for e in existing]
 
     for nz in new_zones:
         best_match = None
-        best_overlap = 0.0
-
+        best_dist = None
         for ez in existing:
             if ez["id"] in matched_existing:
                 continue
-            overlap = _zones_overlap(nz["cells"], existing_cell_map.get(ez["id"], []))
-            if overlap > best_overlap:
-                best_overlap = overlap
+            dist = _match_score(nz, ez)
+            if dist is not None and (best_dist is None or dist < best_dist):
+                best_dist = dist
                 best_match = ez
 
-        if best_match and best_overlap > 0.3:
+        if best_match:
             matched_existing.add(best_match["id"])
             store.update_dead_zone(
                 best_match["id"],
@@ -197,20 +206,18 @@ def update_dead_zones(store: DataStore, shadow_threshold: float, min_cells: int,
                 max_shadow_score=nz["max_shadow"],
                 active=1,
             )
-            store.set_dead_zone_cells(best_match["id"], nz["cells"])
             log.debug("Updated dead zone '%s' (%d cells)", best_match["name"], nz["cell_count"])
         else:
             zone_name = name_dead_zone(nz["center_lat"], nz["center_lon"],
                                         mesh_center_lat, mesh_center_lon, existing_names)
-            zone_id = store.insert_dead_zone(
+            store.insert_dead_zone(
                 zone_name, nz["center_lat"], nz["center_lon"],
                 nz["area_km2"], nz["cell_count"], nz["avg_shadow"], nz["max_shadow"],
             )
-            store.set_dead_zone_cells(zone_id, nz["cells"])
             existing_names.append(zone_name)
             log.info("New dead zone: '%s' (%.2f km2, %d cells)", zone_name, nz["area_km2"], nz["cell_count"])
 
     for ez in existing:
-        if ez["id"] not in matched_existing and ez["active"]:
+        if ez["id"] not in matched_existing:
             store.deactivate_dead_zone(ez["id"])
             log.info("Deactivated dead zone: '%s'", ez["name"])

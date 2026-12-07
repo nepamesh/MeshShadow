@@ -101,17 +101,23 @@ def run_snapshot_taker(store: DataStore):
 
 
 def run_elevation_fetcher(store: DataStore, elevation_fetcher: ElevationFetcher):
-    """Progressively fetch elevation data for grid cells."""
+    """Progressively fetch elevation data for grid cells.
+
+    500 cells every 10 minutes is ~720 API calls/day at 100 points per call,
+    inside OpenTopoData's public limit of 1000/day. With nothing to fetch, or
+    nothing coming back (quota hit, API down), it backs off to every 30 minutes.
+    """
     time.sleep(config.COVERAGE_RECALC_INTERVAL_SEC + 30)
     while True:
         try:
+            updated = 0
             grid_meta = store.get_grid_metadata()
             if grid_meta:
-                elevation_fetcher.fetch_grid_elevations(store, grid_meta, batch_limit=500)
-            time.sleep(300)
+                updated = elevation_fetcher.fetch_grid_elevations(store, grid_meta, batch_limit=500)
+            time.sleep(600 if updated else 1800)
         except Exception as e:
             log.error("Elevation fetcher error: %s", e, exc_info=True)
-            time.sleep(60)
+            time.sleep(600)
 
 
 
@@ -126,8 +132,11 @@ def run_maintenance(store: DataStore):
             store.cleanup_old_packets(max_age_hours=72)
             purged = store.cleanup_out_of_region(
                 config.MESH_CENTER_LAT, config.MESH_CENTER_LON, config.MESH_REGION_RADIUS_KM)
-            log.info("Maintenance: pruned all data >%dd, packets >72h, %d out-of-region nodes",
-                     config.STALE_NODE_DAYS, purged)
+            zones = store.prune_inactive_dead_zones(max_age_hours=retention_hours)
+            store.cleanup_old_anomalies(max_age_days=30)
+            store.optimize()
+            log.info("Maintenance: pruned all data >%dd, packets >72h, %d out-of-region nodes, "
+                     "%d inactive dead zones", config.STALE_NODE_DAYS, purged, zones)
         except Exception as e:
             log.error("Maintenance error: %s", e, exc_info=True)
 
